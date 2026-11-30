@@ -1,14 +1,24 @@
 const std = @import("std");
 
-pub fn build(b: *std.Build) void {
-    const target = b.standardTargetOptions(.{});
-    const optimize = b.standardOptimizeOption(.{});
+pub fn getModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) *std.Build.Module {
+    if (b.modules.contains("ecs")) {
+        return b.modules.get("ecs").?;
+    }
 
-    const mod = b.createModule(.{
+    const module = b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
     });
+
+    return module;
+}
+
+pub fn build(b: *std.Build) void {
+    const target = b.standardTargetOptions(.{});
+    const optimize = b.standardOptimizeOption(.{});
+
+    const mod = getModule(b, target, optimize);
 
     const test_mod = b.createModule(.{
         .root_source_file = b.path("test/main.zig"),
