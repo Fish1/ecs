@@ -5,7 +5,7 @@ pub fn getModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.
         return b.modules.get("ecs").?;
     }
 
-    const module = b.createModule(.{
+    const module = b.addModule("ecs", .{
         .root_source_file = b.path("src/root.zig"),
         .target = target,
         .optimize = optimize,
