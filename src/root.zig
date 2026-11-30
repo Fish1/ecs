@@ -1,22 +1,21 @@
 const std = @import("std");
-// const components = @import("components.zig");
-const events = @import("events.zig");
+
+pub const Entity = usize;
+// pub const INVALID_ENTITY: Entity = std.math.maxInt(usize);
 
 pub fn ComponentStore(comptime T: type) type {
     return struct {
-        const Self = @This();
-
+        allocator: std.mem.Allocator,
         data: std.ArrayList(T),
         entities: std.ArrayList(Entity),
         entity_to_index: std.AutoHashMap(Entity, usize),
-        allocator: std.mem.Allocator,
 
-        pub fn init(allocator: std.mem.Allocator) !Self {
+        pub fn init(allocator: std.mem.Allocator) @This() {
             return .{
-                .data = try std.ArrayList(T).initCapacity(allocator, 64),
-                .entities = try std.ArrayList(Entity).initCapacity(allocator, 64),
-                .entity_to_index = std.AutoHashMap(Entity, usize).init(allocator),
                 .allocator = allocator,
+                .data = .empty,
+                .entities = .empty,
+                .entity_to_index = .init(allocator),
             };
         }
 
@@ -26,11 +25,15 @@ pub fn ComponentStore(comptime T: type) type {
             self.entity_to_index.deinit();
         }
 
-        pub fn add(self: *@This(), entity: Entity, component: T) !void {
+        pub fn set(self: *@This(), entity: Entity, component: T) !void {
+            if (self.entity_to_index.get(entity)) |index| {
+                try self.data.replaceRange(self.allocator, index, 1, &.{component});
+                return;
+            }
+            const index: usize = self.data.items.len;
             try self.data.append(self.allocator, component);
             try self.entities.append(self.allocator, entity);
-            const index: usize = @intCast(self.data.items.len);
-            try self.entity_to_index.put(entity, index - 1);
+            try self.entity_to_index.put(entity, index);
         }
 
         pub fn remove(self: *@This(), entity: Entity) void {
@@ -53,24 +56,25 @@ pub fn ComponentStore(comptime T: type) type {
     };
 }
 
-pub const Entity = usize;
-pub const INVALID_ENTITY: Entity = std.math.maxInt(usize);
-
 pub const EntityManager = struct {
     next_id: Entity = 0,
-    free_list: std.ArrayList(Entity),
+    freeList: std.ArrayList(Entity),
     allocator: std.mem.Allocator,
 
-    pub fn init(allocator: std.mem.Allocator) !@This() {
+    pub fn init(allocator: std.mem.Allocator) @This() {
         return .{
-            .free_list = try std.ArrayList(Entity).initCapacity(allocator, 64),
+            .freeList = .empty,
             .allocator = allocator,
         };
     }
 
+    pub fn deinit(self: *@This()) void {
+        self.freeList.deinit(self.allocator);
+    }
+
     pub fn create(self: *@This()) Entity {
-        if (self.free_list.items.len > 0) {
-            return self.free_list.pop() orelse unreachable;
+        if (self.freeList.items.len > 0) {
+            return self.freeList.pop() orelse unreachable;
         }
 
         defer self.next_id = self.next_id + 1;
@@ -78,7 +82,7 @@ pub const EntityManager = struct {
     }
 
     pub fn destroy(self: *@This(), entity: Entity) !void {
-        try self.free_list.append(self.allocator, entity);
+        try self.freeList.append(self.allocator, entity);
     }
 };
 
@@ -102,17 +106,17 @@ fn EventsTuple(comptime EventTypes: []const type) type {
     return @Tuple(&types);
 }
 
-pub fn World(comptime ComponentTypes: []const type) type {
+pub fn World(comptime ComponentTypes: []const type, comptime EventTypes: []const type, scratchPads: usize) type {
     const Components = ComponentsTuple(ComponentTypes);
+    const Events = EventsTuple(EventTypes);
 
     return struct {
         allocator: std.mem.Allocator,
-        entities: EntityManager,
+        entityManager: EntityManager,
         components: Components,
-        events: struct {
-            collisions: std.ArrayList(events.Collision),
-            deaths: std.ArrayList(events.Death),
-        },
+        events: Events,
+        searchBuffer: std.AutoHashMap(Entity, usize),
+        scratchPads: [scratchPads]std.ArrayList(Entity),
 
         fn componentIndex(comptime T: type) usize {
             inline for (ComponentTypes, 0..) |Registered, index| {
@@ -123,38 +127,96 @@ pub fn World(comptime ComponentTypes: []const type) type {
             @compileError("Component type " ++ @typeName(T) ++ " is not registered in this world");
         }
 
-        pub fn init(allocator: std.mem.Allocator) !@This() {
-            return .{
+        pub fn init(allocator: std.mem.Allocator) @This() {
+            var result: @This() = .{
                 .allocator = allocator,
-                .entities = try EntityManager.init(allocator),
-                .components = try initComponents(allocator),
-                .events = .{
-                    .deaths = try .initCapacity(allocator, 64),
-                    .collisions = try .initCapacity(allocator, 64),
-                },
+                .entityManager = .init(allocator),
+                .components = initComponents(allocator),
+                .events = initEvents(),
+                .searchBuffer = .init(allocator),
+                .scratchPads = undefined,
             };
-        }
-
-        fn initComponents(allocator: std.mem.Allocator) !Components {
-            var result: Components = undefined;
-            if (comptime ComponentTypes.len == 0) {
-                return result;
-            }
-
-            var initializedCount: usize = 0;
-            inline for (0..ComponentTypes.len) |index| {
-                result[index] = try ComponentStore(ComponentTypes[index]).init(allocator);
-                initializedCount = initializedCount + 1;
+            inline for (0..scratchPads) |index| {
+                result.scratchPads[index] = .empty;
             }
             return result;
         }
 
-        pub fn store(self: *@This(), comptime T: type) *ComponentStore(T) {
+        pub fn deinit(self: *@This()) void {
+            self.searchBuffer.deinit();
+            self.entityManager.deinit();
+            inline for (0..ComponentTypes.len) |index| {
+                self.components[index].deinit();
+            }
+            inline for (0..EventTypes.len) |index| {
+                self.events[index].deinit(self.allocator);
+            }
+            inline for (0..scratchPads) |index| {
+                self.scratchPads[index].deinit(self.allocator);
+            }
+        }
+
+        fn initComponents(allocator: std.mem.Allocator) Components {
+            var result: Components = undefined;
+            inline for (0..ComponentTypes.len) |index| {
+                result[index] = ComponentStore(ComponentTypes[index]).init(allocator);
+            }
+            return result;
+        }
+
+        fn initEvents() Events {
+            var result: Events = undefined;
+            inline for (0..EventTypes.len) |index| {
+                result[index] = std.ArrayList(EventTypes[index]).empty;
+            }
+            return result;
+        }
+
+        fn store(self: *@This(), comptime T: type) *ComponentStore(T) {
             return &self.components[comptime componentIndex(T)];
         }
 
-        pub fn add(self: *@This(), entity: Entity, component: anytype) !void {
-            return self.store(@TypeOf(component)).add(entity, component);
+        /// Searches for entities that have all the listed components.
+        pub fn entitiesWith(self: *@This(), comptime ComponentsToSearch: []const type, scratchPad: usize) ![]const Entity {
+            if (scratchPad >= scratchPads) return error.InvalidScratchPad;
+            if (ComponentsToSearch.len > @bitSizeOf(usize)) return error.TooManyComponents;
+            if (ComponentsToSearch.len == 0) return error.InvalidQuery;
+            self.searchBuffer.clearRetainingCapacity();
+            inline for (ComponentsToSearch, 0..ComponentsToSearch.len) |Component, index| {
+                const mask: usize = @as(usize, 1) << @intCast(index);
+                const entities = self.components[comptime componentIndex(Component)].entities.items;
+
+                if (index == 0) {
+                    try self.searchBuffer.ensureUnusedCapacity(@intCast(entities.len));
+                    for (entities) |entity| {
+                        self.searchBuffer.putAssumeCapacity(entity, mask);
+                    }
+                } else {
+                    for (entities) |entity| {
+                        if (self.searchBuffer.getPtr(entity)) |entryMask| {
+                            entryMask.* |= mask;
+                        }
+                    }
+                }
+            }
+
+            const expectedMask: usize = if (ComponentsToSearch.len == @bitSizeOf(usize))
+                std.math.maxInt(usize)
+            else
+                (@as(usize, 1) << @intCast(ComponentsToSearch.len)) - 1;
+            var iter = self.searchBuffer.iterator();
+            self.scratchPads[scratchPad].clearRetainingCapacity();
+            while (iter.next()) |entry| {
+                if (entry.value_ptr.* == expectedMask) {
+                    try self.scratchPads[scratchPad].append(self.allocator, entry.key_ptr.*);
+                }
+            }
+
+            return self.scratchPads[scratchPad].items;
+        }
+
+        pub fn set(self: *@This(), entity: Entity, component: anytype) !void {
+            return self.store(@TypeOf(component)).set(entity, component);
         }
 
         pub fn get(self: *@This(), comptime T: type, entity: Entity) ?*T {
@@ -163,6 +225,16 @@ pub fn World(comptime ComponentTypes: []const type) type {
 
         pub fn remove(self: *@This(), comptime T: type, entity: Entity) void {
             self.store(T).remove(entity);
+        }
+
+        pub fn createEntity(self: *@This()) Entity {
+            return self.entityManager.create();
+        }
+
+        pub fn resetEvents(self: *@This()) void {
+            inline for (0..EventTypes.len) |index| {
+                self.events[index].clearRetainingCapacity();
+            }
         }
     };
 }
